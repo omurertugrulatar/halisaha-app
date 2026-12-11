@@ -250,7 +250,7 @@
                     <h2 class="text-xl sm:text-2xl font-bold tracking-tight text-white flex items-center gap-2">
                         <i class="fa-solid fa-award text-orange-400"></i> Maç Puanı &amp; MVP
                     </h2>
-                    <p class="text-sm text-zinc-400 mt-1">Maç bittikten sonra her oyuncu, o maçta oynayan diğer oyunculara 6-10 arası puan verir. Ortalaması en yüksek oyuncu MVP olur; bu puanlar sonraki kadro dengesinde de kullanılır.</p>
+                    <p class="text-sm text-zinc-400 mt-1">Maç bittikten sonra her oyuncu, o maçta oynayan diğer oyunculara 6, 7, 8, 9 ya da 10 puan verir ve bir oyuncuyu da kendince maçın adamı (MVP) seçer. En çok MVP oyu alan oyuncu MVP olur (eşitlikte puan ortalaması bakar); puanlar sonraki kadro dengesinde de kullanılır.</p>
                 </div>
 
                 <div id="mvp-locked-notice" class="hidden bg-orange-500/10 border border-orange-500/30 rounded-3xl p-6 text-center space-y-3">
@@ -294,14 +294,19 @@
                     </div>
 
                     <div class="space-y-3">
-                        <h3 class="text-xs font-bold text-zinc-300 uppercase tracking-wider">Maçtaki Diğer Oyuncuları Puanlayın (6-10)</h3>
-                        <div id="mvp-nominees-grid" class="grid grid-cols-1 sm:grid-cols-2 gap-3 max-h-96 overflow-y-auto pr-1"></div>
+                        <div class="flex items-center justify-between gap-2">
+                            <h3 class="text-xs font-bold text-zinc-300 uppercase tracking-wider">Diğer Oyuncuları Puanlayın</h3>
+                            <span id="mr-progress" class="text-[11px] font-bold text-zinc-400"></span>
+                        </div>
+                        <div class="w-full bg-white/5 h-1.5 rounded-full overflow-hidden"><div id="mr-progress-bar" class="bg-gradient-to-r from-orange-500 to-rose-500 h-full transition-all" style="width: 0%;"></div></div>
+                        <p id="mr-mvp-summary" class="text-[11px] font-semibold"></p>
+                        <div id="mvp-nominees-grid" class="grid grid-cols-1 sm:grid-cols-2 gap-3 max-h-[30rem] overflow-y-auto pr-1"></div>
                     </div>
 
                     <div class="pt-4 border-t border-white/[0.08] flex justify-between items-center">
                         <span class="text-xs text-zinc-400" id="total-votes-cast">Puanlayan: 0</span>
                         <button id="mr-submit-btn" onclick="submitMatchRatings()" class="bg-gradient-to-r from-orange-500 to-rose-500 text-slate-950 font-semibold tracking-tight px-6 py-2.5 rounded-3xl transition-all shadow-xl shadow-orange-500/20 text-xs flex items-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed">
-                            <i class="fa-solid fa-paper-plane"></i> Puanları Gönder
+                            <i class="fa-solid fa-paper-plane"></i> Puanları ve MVP Oyunu Gönder
                         </button>
                     </div>
                 </div>
@@ -458,6 +463,8 @@
         let currentTabId = 'mvp-vote';
         let evalSubmitting = false;
         let mrDraft = {};
+        let mrMvp = '';            // oy verenin kendince seçtiği maçın adamı (oyuncu kimliği)
+        let mrMissing = new Set(); // gönderirken puanı eksik kalan oyuncular (kırmızı çerçeve)
         let mrSubmitting = false;
 
         function esc(v) {
@@ -747,6 +754,8 @@
 
         function onMatchVoterChange() {
             mrDraft = {};
+            mrMvp = '';
+            mrMissing = new Set();
             document.getElementById('mvp-voter-pin').value = '';
             document.getElementById('password-change-form').classList.add('hidden');
             document.getElementById('old-pin').value = '';
@@ -760,7 +769,9 @@
         function getMatchScoreMap(m) {
             if (m.playerScores && Object.keys(m.playerScores).length > 0) return { scores: m.playerScores, provisional: false };
             const agg = {};
+            const mv = {};
             matchRatings.filter(r => r.matchId === m.id).forEach(r => {
+                if (r.mvpVote) mv[r.mvpVote] = (mv[r.mvpVote] || 0) + 1;
                 Object.keys(r.scores || {}).forEach(pid => {
                     const v = Number(r.scores[pid]);
                     if (isNaN(v)) return;
@@ -770,7 +781,7 @@
                 });
             });
             const scores = {};
-            Object.keys(agg).forEach(pid => { scores[pid] = { avg: Math.round(agg[pid].sum / agg[pid].count * 100) / 100, count: agg[pid].count }; });
+            Object.keys(agg).forEach(pid => { scores[pid] = { avg: Math.round(agg[pid].sum / agg[pid].count * 100) / 100, count: agg[pid].count, mvpVotes: mv[pid] || 0 }; });
             return { scores, provisional: m.finalized === false };
         }
 
@@ -786,7 +797,7 @@
 
             const scored = [...A, ...B].filter(r => r.sc);
             let mvpId = provisional ? null : (m.mvpId || null);
-            if (!mvpId && scored.length) mvpId = [...scored].sort((a, b) => b.sc.avg - a.sc.avg || b.sc.count - a.sc.count)[0].p.id;
+            if (!mvpId && scored.length) mvpId = [...scored].sort((a, b) => (b.sc.mvpVotes || 0) - (a.sc.mvpVotes || 0) || b.sc.avg - a.sc.avg || b.sc.count - a.sc.count)[0].p.id;
             const mvpRow = scored.find(r => r.p.id === mvpId) || null;
 
             const teamAvg = rows => { const k = rows.filter(r => r.sc); return k.length ? k.reduce((s, r) => s + r.sc.avg, 0) / k.length : null; };
@@ -809,7 +820,7 @@
                                 ${isMvp ? '<i class="fa-solid fa-crown text-orange-300 text-[11px]" title="Maçın adamı"></i>' : ''}
                                 ${r.goals > 0 ? `<span class="text-[10px] font-bold text-zinc-200 shrink-0" title="Gol">⚽${r.goals > 1 ? ' x' + r.goals : ''}</span>` : ''}
                             </div>
-                            <div class="text-[10px] text-zinc-400">${esc(r.p.position)}${r.sc ? ' • ' + r.sc.count + ' puan' : ''}</div>
+                            <div class="text-[10px] text-zinc-400">${esc(r.p.position)}${r.sc ? ' • ' + r.sc.count + ' puan' : ''}${r.sc && r.sc.mvpVotes ? ' • <span class="text-amber-300">' + r.sc.mvpVotes + ' MVP oyu</span>' : ''}</div>
                         </div>
                         <div class="text-right shrink-0">
                             ${r.sc ? `<span class="text-lg font-bold tracking-tight ${t.text}">${r.sc.avg.toFixed(1)}</span><span class="text-[10px] text-zinc-500">/10</span>` : '<span class="text-sm font-bold text-zinc-600">—</span>'}
@@ -962,19 +973,65 @@
             status.textContent = 'Diğer tüm oyuncuları 6-10 arası puanlayın (zorunlu). Gönderdikten sonra değiştirilemez.';
             submitBtn.disabled = false;
 
-            grid.innerHTML = participants.filter(p => p.id !== voterId).map(p => `
-                <div class="bg-[#0a0a0a]/80 p-3 rounded-3xl border border-white/[0.08] flex items-center justify-between gap-2">
-                    <div class="flex items-center space-x-3 min-w-0">
-                        <div class="w-8 h-8 shrink-0 rounded-full bg-white/5 text-orange-400 font-bold flex items-center justify-center text-xs border border-white/[0.08]">${esc(p.name.charAt(0))}</div>
-                        <div class="min-w-0">
-                            <p class="text-xs truncate">${nameBtn(p.id, p.name, 'text-white truncate')}</p>
-                            <p class="text-[10px] text-zinc-400">${esc(p.position)}</p>
+            renderMrNominees();
+        }
+
+        // Oy verenin dışındaki oyuncular için 6-10 düğmeleri ve MVP seçimi (taslak mrDraft / mrMvp'de tutulur)
+        function renderMrNominees() {
+            const open = getOpenMatch();
+            const voterId = document.getElementById('mvp-voter-select').value;
+            const grid = document.getElementById('mvp-nominees-grid');
+            if (!open || !voterId || !grid) return;
+            const others = getMatchParticipants(open).filter(p => p.id !== voterId);
+            if (mrMvp && !others.some(p => p.id === mrMvp)) mrMvp = '';
+
+            grid.innerHTML = others.map(p => {
+                const v = mrDraft[p.id];
+                const isMvp = mrMvp === p.id;
+                const missing = mrMissing.has(p.id);
+                return `
+                <div id="mr-card-${esc(p.id)}" class="p-3 rounded-3xl border ${isMvp ? 'bg-amber-500/10 border-amber-400/60' : (missing ? 'bg-rose-500/10 border-rose-500/60' : 'bg-[#0a0a0a]/80 border-white/[0.08]')} space-y-2.5">
+                    <div class="flex items-center justify-between gap-2">
+                        <div class="flex items-center space-x-3 min-w-0">
+                            <div class="w-8 h-8 shrink-0 rounded-full bg-white/5 text-orange-400 font-bold flex items-center justify-center text-xs border border-white/[0.08]">${esc(p.name.charAt(0))}</div>
+                            <div class="min-w-0">
+                                <p class="text-xs truncate">${nameBtn(p.id, p.name, 'text-white truncate')}</p>
+                                <p class="text-[10px] text-zinc-400">${esc(p.position)}</p>
+                            </div>
                         </div>
+                        <button type="button" onclick="setMrMvp('${esc(p.id)}')" class="shrink-0 px-2.5 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-1.5 transition-all ${isMvp ? 'bg-amber-400 text-slate-950 border-amber-300' : 'bg-white/5 text-zinc-300 border-white/[0.08] hover:bg-white/10'}" title="Bu oyuncuyu maçın adamı seç">
+                            <i class="fa-solid fa-crown"></i> ${isMvp ? 'MVP seçtiniz' : 'MVP seç'}
+                        </button>
                     </div>
-                    <input type="number" min="6" max="10" step="0.5" placeholder="6-10" data-nominee-id="${p.id}" value="${mrDraft[p.id] ?? ''}"
-                        oninput="mrDraft['${p.id}'] = this.value"
-                        class="match-score-input w-16 shrink-0 bg-white/5 border border-white/[0.08] text-orange-400 text-sm font-bold rounded-lg p-1.5 text-center focus:ring-2 focus:ring-orange-500 focus:outline-none">
-                </div>`).join('');
+                    <div class="grid grid-cols-5 gap-1.5">
+                        ${[6, 7, 8, 9, 10].map(n => `<button type="button" onclick="setMrScore('${esc(p.id)}', ${n})" class="py-2.5 rounded-xl text-sm font-black border transition-all ${v === n ? 'bg-gradient-to-r from-orange-500 to-rose-500 text-slate-950 border-transparent shadow-lg shadow-orange-500/20 scale-105' : 'bg-white/5 text-zinc-300 border-white/[0.08] hover:bg-white/10'}">${n}</button>`).join('')}
+                    </div>
+                </div>`;
+            }).join('');
+
+            const rated = others.filter(p => typeof mrDraft[p.id] === 'number').length;
+            document.getElementById('mr-progress').textContent = `${rated}/${others.length} puanlandı`;
+            document.getElementById('mr-progress-bar').style.width = (others.length ? Math.round(rated / others.length * 100) : 0) + '%';
+            const sum = document.getElementById('mr-mvp-summary');
+            const mvpP = others.find(p => p.id === mrMvp);
+            if (mvpP) {
+                sum.className = 'text-[11px] font-semibold text-amber-300';
+                sum.innerHTML = `<i class="fa-solid fa-crown mr-1"></i>Maçın adamı olarak ${esc(mvpP.name)} seçildi.`;
+            } else {
+                sum.className = 'text-[11px] font-semibold text-zinc-400';
+                sum.innerHTML = '<i class="fa-solid fa-crown mr-1"></i>Kendinize göre maçın adamını taç düğmesiyle seçin (zorunlu, tek kişi).';
+            }
+        }
+
+        function setMrScore(id, n) {
+            mrDraft[id] = n;
+            mrMissing.delete(id);
+            renderMrNominees();
+        }
+
+        function setMrMvp(id) {
+            mrMvp = (mrMvp === id) ? '' : id;
+            renderMrNominees();
         }
 
         function showToast(text) {
@@ -1121,29 +1178,35 @@
                 return;
             }
 
+            const others = ids.filter(id => id !== voterId);
             const scores = {};
-            let bad = 0;
-            document.querySelectorAll('#mvp-nominees-grid .match-score-input').forEach(input => {
-                input.classList.remove('border-red-500');
-                const raw = String(input.value).trim();
-                const n = parseFloat(raw);
-                if (raw === '' || isNaN(n) || n < 6 || n > 10) {
-                    bad++;
-                    input.classList.add('border-red-500');
-                } else {
-                    scores[input.getAttribute('data-nominee-id')] = n;
-                }
+            mrMissing = new Set();
+            others.forEach(id => {
+                const n = mrDraft[id];
+                if (Number.isInteger(n) && n >= 6 && n <= 10) scores[id] = n; else mrMissing.add(id);
             });
-            if (bad > 0 || Object.keys(scores).length !== ids.length - 1) {
-                showToast("Lütfen maçtaki diğer tüm oyuncuları 6-10 arasında puanlayın.");
+            if (mrMissing.size > 0) {
+                renderMrNominees();
+                showToast(`Puanı eksik ${mrMissing.size} oyuncu var; her biri için 6-10 arası bir puan seçin.`);
+                const first = document.getElementById('mr-card-' + [...mrMissing][0]);
+                if (first) first.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                return;
+            }
+            if (!mrMvp || !others.includes(mrMvp)) {
+                showToast("Lütfen maçın adamı (MVP) olarak bir oyuncu seçin.");
+                const sum = document.getElementById('mr-mvp-summary');
+                sum.className = 'text-[11px] font-semibold text-rose-400';
+                sum.scrollIntoView({ behavior: 'smooth', block: 'center' });
                 return;
             }
 
             mrSubmitting = true;
             try {
                 const ref = db.collection('match_ratings').doc(`${open.id}_${voterId}`);
-                await ref.set({ matchId: open.id, voterId, scores, ts: Date.now() });
+                await ref.set({ matchId: open.id, voterId, scores, mvpVote: mrMvp, ts: Date.now() });
                 mrDraft = {};
+                mrMvp = '';
+                mrMissing = new Set();
 
                 showToast("Puanlarınız kaydedildi, teşekkürler! MVP, tüm oyuncular puanlayınca açıklanır.");
             } catch (err) {
@@ -2061,6 +2124,87 @@
             return { form: ema === null ? null : Math.round(ema), n };
         }
 
+        // ---- Performansa dayalı otomatik rating ayarı (maç sonrası puanlar, form düşüşü, mevkiye özgü gol istatistiği) ----
+        const PERF = {
+            relNeg: 6, relPos: 3,       // maç ortalamasının altında / üstünde kalınan her 1 puan için rating puanı (son maçlara ağırlık verilir)
+            relAlpha: 0.4,
+            trendW: 4, trendMin: -5,    // son 2 maçın puanı önceki ortalamadan düşükse ek düşüş
+            fwdW: 6, fwdMin: -6, fwdMax: 4,   // forvet: maç başı gol, forvetlerin ortalamasının (en az 0,5 en çok 1,5) altı / üstü
+            defW: 3, defMin: -6, defMax: 3,   // defans: maç başı yenen gol, ligdeki takım başı gol ortalamasına göre
+            gkW: 4, gkMin: -7, gkMax: 3,      // kaleci: aynı ölçüt, daha ağır
+            total: [-15, 8]             // otomatik ayarların toplam sınırı
+        };
+        let _perfCache = { m: null, p: null, ctx: null };
+        function perfContext() {
+            if (_perfCache.m === matches && _perfCache.p === players) return _perfCache.ctx;
+            const mean = a => a.reduce((s, x) => s + x, 0) / a.length;
+            const deltas = {}, scores = {};
+            const closed = matches.filter(m => m.finalized === true && m.playerScores && Object.keys(m.playerScores).length > 0);
+            [...closed].reverse().forEach(m => { // eskiden yeniye
+                const ids = Object.keys(m.playerScores).filter(id => m.playerScores[id] && typeof m.playerScores[id].avg === 'number');
+                if (ids.length < 2) return;
+                const mu = mean(ids.map(id => m.playerScores[id].avg));
+                ids.forEach(id => {
+                    (deltas[id] = deltas[id] || []).push(m.playerScores[id].avg - mu);
+                    (scores[id] = scores[id] || []).push(m.playerScores[id].avg);
+                });
+            });
+            const conceded = {};
+            let tg = 0, tn = 0;
+            matches.forEach(m => {
+                const A = m.teamAIds || [], B = m.teamBIds || [];
+                if (!A.length || !B.length) return;
+                const sA = m.teamAScore || 0, sB = m.teamBScore || 0;
+                tg += sA + sB; tn += 2;
+                A.forEach(id => { const c = conceded[id] || (conceded[id] = { sum: 0, n: 0 }); c.sum += sB; c.n++; });
+                B.forEach(id => { const c = conceded[id] || (conceded[id] = { sum: 0, n: 0 }); c.sum += sA; c.n++; });
+            });
+            const fw = players.filter(p => p.position === 'Forvet' && (p.matches || 0) > 0);
+            const fwM = fw.reduce((s, p) => s + (p.matches || 0), 0);
+            const fwG = fw.reduce((s, p) => s + (p.goals || 0), 0);
+            const ctx = {
+                deltas, scores, conceded,
+                teamGoals: tn ? tg / tn : null,
+                fwdExpected: Math.max(0.5, Math.min(1.5, fwM ? fwG / fwM : 0.8))
+            };
+            _perfCache = { m: matches, p: players, ctx };
+            return ctx;
+        }
+
+        function getPerfAdjust(player) {
+            const c = perfContext();
+            const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+            let rel = 0, trend = 0, pos = 0;
+
+            // 1) Maçlardaki ortalamanın altında / üstünde kalma (MVP oylamasındaki arkadaş puanları)
+            const d = c.deltas[player.id] || [];
+            if (d.length) {
+                let ema = null;
+                d.forEach(x => { ema = ema === null ? x : PERF.relAlpha * x + (1 - PERF.relAlpha) * ema; });
+                rel = (ema < 0 ? ema * PERF.relNeg : ema * PERF.relPos) * Math.min(1, d.length / 2);
+            }
+            // 2) Form düşüşü: son 2 maçın ortalaması, öncekilerin ortalamasından düşükse
+            const sc = c.scores[player.id] || [];
+            if (sc.length >= 3) {
+                const recent = (sc[sc.length - 1] + sc[sc.length - 2]) / 2;
+                const earlier = sc.slice(0, -2).reduce((s, x) => s + x, 0) / (sc.length - 2);
+                if (recent < earlier) trend = Math.max(PERF.trendMin, (recent - earlier) * PERF.trendW);
+            }
+            // 3) Mevkiye özgü: forvet az gol atarsa, defans ve kaleci çok gol yerse rating düşer
+            if (player.position === 'Forvet') {
+                const n = player.matches || 0;
+                if (n > 0) pos = clamp(((player.goals || 0) / n - c.fwdExpected) * PERF.fwdW, PERF.fwdMin, PERF.fwdMax) * Math.min(1, n / 3);
+            } else if ((player.position === 'Defans' || player.position === 'Kaleci') && c.teamGoals !== null) {
+                const cn = c.conceded[player.id];
+                if (cn && cn.n > 0) {
+                    const gk = player.position === 'Kaleci';
+                    pos = clamp((c.teamGoals - cn.sum / cn.n) * (gk ? PERF.gkW : PERF.defW), gk ? PERF.gkMin : PERF.defMin, gk ? PERF.gkMax : PERF.defMax) * Math.min(1, cn.n / 3);
+                }
+            }
+            const total = clamp(rel + trend + pos, PERF.total[0], PERF.total[1]);
+            return { rel, trend, pos, total };
+        }
+
         function calculateTrueRating(player) {
             const vs = getVoteStats(player);
             const voteAvg = vs.overall !== null ? vs.overall : 70;
@@ -2071,8 +2215,9 @@
             const winBonus = Math.min((player.wins || 0) * 0.4, 4);
             const mvpBonus = (player.mvpCount || 0) * 1.5;
             const adj = Number.isFinite(player.ratingAdjust) ? player.ratingAdjust : 0;
-            const finalRating = Math.max(1, Math.min(Math.round(base + goalBonus + winBonus + mvpBonus + adj), 99));
-            return { trueRating: finalRating, voteAvg, form: fi.form, formMatches: fi.n, voteCount: vs.count };
+            const perf = getPerfAdjust(player);
+            const finalRating = Math.max(1, Math.min(Math.round(base + goalBonus + winBonus + mvpBonus + perf.total + adj), 99));
+            return { trueRating: finalRating, voteAvg, form: fi.form, formMatches: fi.n, voteCount: vs.count, perf };
         }
 
         // Radar grafiği (sayfa temasına uygun mor tonlarda)

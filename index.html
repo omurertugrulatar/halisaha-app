@@ -707,7 +707,7 @@
                 <div class="glass-panel p-6 rounded-2xl border border-slate-700 space-y-4">
                     <div>
                         <h2 class="text-lg font-extrabold text-white flex items-center gap-2"><i class="fa-solid fa-futbol text-emerald-400"></i> Gönderilen Maç Puanları (MVP oylaması)</h2>
-                        <p class="text-xs text-slate-400 mt-1">Satırdaki oyuncunun sütundaki oyuncuya verdiği 6-10 puan. Altta her oyuncunun aldığı ortalama görünür; en yüksek ortalama MVP'dir. Yanlış ya da şüpheli bir puanlamayı satırın sonundaki düğmeyle silebilirsiniz.</p>
+                        <p class="text-xs text-slate-400 mt-1">Satırdaki oyuncunun sütundaki oyuncuya verdiği 6-10 puan; oy verenin adının altında seçtiği MVP görünür. Altta her oyuncunun aldığı ortalama ve MVP oyu sayısı var; en çok MVP oyunu alan (eşitlikte en yüksek ortalama) MVP olur. Yanlış ya da şüpheli bir puanlamayı satırın sonundaki düğmeyle silebilirsiniz.</p>
                     </div>
                     <div class="max-w-md">
                         <label class="block text-xs font-semibold text-slate-300 mb-1">Maç</label>
@@ -1169,7 +1169,7 @@
             if (total > 0 && got >= total) {
                 autoFinalizing.add(open.id);
                 finalizeMatch(open.id)
-                    .then(res => showToast(res && res.name ? `Herkes puanladı! MVP: ${res.name} (ort. ${res.avg})` : 'Maç puanlaması kapandı.'))
+                    .then(res => showToast(res && res.name ? `Herkes puanladı! MVP: ${res.name} (${res.votes || 0} MVP oyu, ort. ${res.avg})` : 'Maç puanlaması kapandı.'))
                     .catch(err => { autoFinalizing.delete(open.id); reportErr('match.autoFinalize', err); });
             }
         }
@@ -1262,7 +1262,88 @@ function getVoteStats(player) {
             return getFormInfo(playerId).form;
         }
 
-        // Gerçek Rating: rating oylaması + maç puanı formu + gol/galibiyet/MVP bonusu
+        // ---- Performansa dayalı otomatik rating ayarı (maç sonrası puanlar, form düşüşü, mevkiye özgü gol istatistiği) ----
+        const PERF = {
+            relNeg: 6, relPos: 3,       // maç ortalamasının altında / üstünde kalınan her 1 puan için rating puanı (son maçlara ağırlık verilir)
+            relAlpha: 0.4,
+            trendW: 4, trendMin: -5,    // son 2 maçın puanı önceki ortalamadan düşükse ek düşüş
+            fwdW: 6, fwdMin: -6, fwdMax: 4,   // forvet: maç başı gol, forvetlerin ortalamasının (en az 0,5 en çok 1,5) altı / üstü
+            defW: 3, defMin: -6, defMax: 3,   // defans: maç başı yenen gol, ligdeki takım başı gol ortalamasına göre
+            gkW: 4, gkMin: -7, gkMax: 3,      // kaleci: aynı ölçüt, daha ağır
+            total: [-15, 8]             // otomatik ayarların toplam sınırı
+        };
+        let _perfCache = { m: null, p: null, ctx: null };
+        function perfContext() {
+            if (_perfCache.m === matches && _perfCache.p === players) return _perfCache.ctx;
+            const mean = a => a.reduce((s, x) => s + x, 0) / a.length;
+            const deltas = {}, scores = {};
+            const closed = matches.filter(m => m.finalized === true && m.playerScores && Object.keys(m.playerScores).length > 0);
+            [...closed].reverse().forEach(m => { // eskiden yeniye
+                const ids = Object.keys(m.playerScores).filter(id => m.playerScores[id] && typeof m.playerScores[id].avg === 'number');
+                if (ids.length < 2) return;
+                const mu = mean(ids.map(id => m.playerScores[id].avg));
+                ids.forEach(id => {
+                    (deltas[id] = deltas[id] || []).push(m.playerScores[id].avg - mu);
+                    (scores[id] = scores[id] || []).push(m.playerScores[id].avg);
+                });
+            });
+            const conceded = {};
+            let tg = 0, tn = 0;
+            matches.forEach(m => {
+                const A = m.teamAIds || [], B = m.teamBIds || [];
+                if (!A.length || !B.length) return;
+                const sA = m.teamAScore || 0, sB = m.teamBScore || 0;
+                tg += sA + sB; tn += 2;
+                A.forEach(id => { const c = conceded[id] || (conceded[id] = { sum: 0, n: 0 }); c.sum += sB; c.n++; });
+                B.forEach(id => { const c = conceded[id] || (conceded[id] = { sum: 0, n: 0 }); c.sum += sA; c.n++; });
+            });
+            const fw = players.filter(p => p.position === 'Forvet' && (p.matches || 0) > 0);
+            const fwM = fw.reduce((s, p) => s + (p.matches || 0), 0);
+            const fwG = fw.reduce((s, p) => s + (p.goals || 0), 0);
+            const ctx = {
+                deltas, scores, conceded,
+                teamGoals: tn ? tg / tn : null,
+                fwdExpected: Math.max(0.5, Math.min(1.5, fwM ? fwG / fwM : 0.8))
+            };
+            _perfCache = { m: matches, p: players, ctx };
+            return ctx;
+        }
+
+        function getPerfAdjust(player) {
+            const c = perfContext();
+            const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+            let rel = 0, trend = 0, pos = 0;
+
+            // 1) Maçlardaki ortalamanın altında / üstünde kalma (MVP oylamasındaki arkadaş puanları)
+            const d = c.deltas[player.id] || [];
+            if (d.length) {
+                let ema = null;
+                d.forEach(x => { ema = ema === null ? x : PERF.relAlpha * x + (1 - PERF.relAlpha) * ema; });
+                rel = (ema < 0 ? ema * PERF.relNeg : ema * PERF.relPos) * Math.min(1, d.length / 2);
+            }
+            // 2) Form düşüşü: son 2 maçın ortalaması, öncekilerin ortalamasından düşükse
+            const sc = c.scores[player.id] || [];
+            if (sc.length >= 3) {
+                const recent = (sc[sc.length - 1] + sc[sc.length - 2]) / 2;
+                const earlier = sc.slice(0, -2).reduce((s, x) => s + x, 0) / (sc.length - 2);
+                if (recent < earlier) trend = Math.max(PERF.trendMin, (recent - earlier) * PERF.trendW);
+            }
+            // 3) Mevkiye özgü: forvet az gol atarsa, defans ve kaleci çok gol yerse rating düşer
+            if (player.position === 'Forvet') {
+                const n = player.matches || 0;
+                if (n > 0) pos = clamp(((player.goals || 0) / n - c.fwdExpected) * PERF.fwdW, PERF.fwdMin, PERF.fwdMax) * Math.min(1, n / 3);
+            } else if ((player.position === 'Defans' || player.position === 'Kaleci') && c.teamGoals !== null) {
+                const cn = c.conceded[player.id];
+                if (cn && cn.n > 0) {
+                    const gk = player.position === 'Kaleci';
+                    pos = clamp((c.teamGoals - cn.sum / cn.n) * (gk ? PERF.gkW : PERF.defW), gk ? PERF.gkMin : PERF.defMin, gk ? PERF.gkMax : PERF.defMax) * Math.min(1, cn.n / 3);
+                }
+            }
+            const total = clamp(rel + trend + pos, PERF.total[0], PERF.total[1]);
+            return { rel, trend, pos, total };
+        }
+
+        // Gerçek Rating: rating oylaması + maç puanı formu + gol/galibiyet/MVP bonusu + performans ayarı
         // Admin rating girmez; her şey kadrodaki oyuncuların oylarından ve maç sonrası puanlarından çıkar.
         function calculateTrueRating(player) {
             const vs = getVoteStats(player);
@@ -1278,11 +1359,13 @@ function getVoteStats(player) {
 
             // Yönetici ayarı: oy manipülasyonlarını dengelemek için elle eklenen artı/eksi puan
             const adj = Number.isFinite(player.ratingAdjust) ? player.ratingAdjust : 0;
-            const finalRating = Math.max(1, Math.min(Math.round(base + goalBonus + winBonus + mvpBonus + adj), 99));
+            const perf = getPerfAdjust(player);
+            const finalRating = Math.max(1, Math.min(Math.round(base + goalBonus + winBonus + mvpBonus + perf.total + adj), 99));
 
             return {
                 trueRating: finalRating,
                 adjust: adj,
+                perf,
                 voteAvg,
                 form: fi.form,
                 formMatches: fi.n,
@@ -1698,7 +1781,7 @@ function getVoteStats(player) {
 
             const noteEl = document.getElementById('detail-radar-note');
             if (noteEl) {
-                noteEl.textContent = (tr.adjust ? `Yönetici ayarı: ${tr.adjust > 0 ? '+' : ''}${tr.adjust} • ` : '') + (eff.hasPeerVotes
+                noteEl.textContent = (tr.adjust ? `Yönetici ayarı: ${tr.adjust > 0 ? '+' : ''}${tr.adjust} • ` : '') + (Math.abs(tr.perf.total) >= 0.5 ? `Performans ayarı: ${tr.perf.total > 0 ? '+' : ''}${tr.perf.total.toFixed(1)} (maç ort. ${tr.perf.rel.toFixed(1)}, form düşüşü ${tr.perf.trend.toFixed(1)}, mevki ${tr.perf.pos.toFixed(1)}) • ` : '') + (eff.hasPeerVotes
                     ? `${eff.count} oyun ağırlıklı ortalaması` + (eff.rounds > 1 ? ` (${eff.rounds} tur)` : '') + (eff.trimmed ? ' • uç oylar çıkarıldı' : '') + (tr.form !== null ? ` • Maç formu: ${(tr.form / 10).toFixed(1)}/10 (${tr.formMatches} maç)` : '')
                     : 'Henüz oylama yok — varsayılan değerler gösteriliyor');
             }
@@ -2301,7 +2384,12 @@ function renderRatingSubmissions() {
             const parts = [...(m.teamAIds || []).map(id => ({ id, team: 'A' })), ...(m.teamBIds || []).map(id => ({ id, team: 'B' }))]
                 .map(x => ({ ...x, p: players.find(p => p.id === x.id) })).filter(x => x.p);
             const byVoter = new Map();
-            matchRatings.filter(r => r.matchId === m.id).forEach(r => byVoter.set(r.voterId, r.scores || {}));
+            const mvpOf = new Map();
+            const mvCount = {};
+            matchRatings.filter(r => r.matchId === m.id).forEach(r => {
+                byVoter.set(r.voterId, r.scores || {});
+                if (r.mvpVote) { mvpOf.set(r.voterId, r.mvpVote); mvCount[r.mvpVote] = (mvCount[r.mvpVote] || 0) + 1; }
+            });
 
             const avgOf = pid => {
                 const vals = [];
@@ -2311,7 +2399,7 @@ function renderRatingSubmissions() {
             const stats = new Map(parts.map(x => [x.id, avgOf(x.id)]));
             let mvpId = m.finalized === false ? null : (m.mvpId || null);
             if (!mvpId) {
-                const best = [...stats.entries()].filter(([, s]) => s.avg !== null).sort((a, b) => b[1].avg - a[1].avg || b[1].n - a[1].n)[0];
+                const best = [...stats.entries()].filter(([, s]) => s.avg !== null).sort((a, b) => (mvCount[b[0]] || 0) - (mvCount[a[0]] || 0) || b[1].avg - a[1].avg || b[1].n - a[1].n)[0];
                 mvpId = best ? best[0] : null;
             }
             summary.textContent = `${byVoter.size}/${parts.length} oyuncu puan verdi` + (m.finalized === false ? ' • puanlama açık (MVP geçici)' : ' • puanlama kapandı');
@@ -2321,7 +2409,7 @@ function renderRatingSubmissions() {
             const rows = parts.map(v => {
                 const sc = byVoter.get(v.id);
                 return `<tr class="border-t border-slate-800 ${sc ? '' : 'opacity-60'}">
-                    <td class="px-2 py-1.5 text-xs font-semibold text-slate-200 whitespace-nowrap">${dot(v.team)}${esc(v.p.name)}${sc ? '' : ' <span class="text-[9px] text-amber-400">(vermedi)</span>'}</td>
+                    <td class="px-2 py-1.5 text-xs font-semibold text-slate-200 whitespace-nowrap">${dot(v.team)}${esc(v.p.name)}${sc ? '' : ' <span class="text-[9px] text-amber-400">(vermedi)</span>'}${mvpOf.get(v.id) ? `<div class="text-[9px] text-amber-300 font-normal"><i class="fa-solid fa-crown mr-1"></i>MVP oyu: ${esc(pName(mvpOf.get(v.id)))}</div>` : ''}</td>
                     ${parts.map(t => {
                         if (t.id === v.id) return '<td class="px-1.5 py-1.5 text-center text-slate-700 text-xs">—</td>';
                         const val = sc ? sc[t.id] : undefined;
@@ -2340,7 +2428,12 @@ function renderRatingSubmissions() {
             const reopenBtn = m.finalized === true ? `<button onclick="reopenMatchRating('${m.id}')" class="text-[10px] font-bold px-3 py-1.5 rounded-lg border bg-amber-500/15 text-amber-300 border-amber-500/40 hover:bg-amber-500/25"><i class="fa-solid fa-lock-open mr-1"></i>Puanlamayı Yeniden Aç</button>` : '';
             const delAllBtn = byVoter.size ? `<button onclick="deleteAllMatchVotes('${m.id}')" class="text-[10px] font-bold px-3 py-1.5 rounded-lg border bg-red-500/15 text-red-300 border-red-500/40 hover:bg-red-500/25"><i class="fa-solid fa-trash mr-1"></i>Bu maçın tüm puanlarını sil</button>` : '';
             const delAll = (reopenBtn || delAllBtn) ? `<div class="flex flex-wrap justify-end gap-2 mb-2">${reopenBtn}${delAllBtn}</div>` : '';
-            table.innerHTML = `${delAll}<table class="w-full text-left"><thead><tr><th class="px-2 py-2 text-[10px] text-slate-400 font-bold">Puan veren ↓ / Alan →</th>${head}<th class="px-2 py-2 text-right text-[10px] text-slate-400 font-bold">İşlem</th></tr></thead><tbody>${rows}${foot}</tbody></table>`;
+            const foot2 = `<tr class="border-t border-amber-500/30 bg-amber-500/5">
+                <td class="px-2 py-2 text-[10px] font-black text-amber-300 whitespace-nowrap"><i class="fa-solid fa-crown mr-1"></i>MVP oyu sayısı</td>
+                ${parts.map(t => `<td class="px-1.5 py-2 text-center text-xs font-black ${t.id === mvpId ? 'text-amber-300' : 'text-slate-300'}">${mvCount[t.id] || 0}</td>`).join('')}
+                <td></td>
+            </tr>`;
+            table.innerHTML = `${delAll}<table class="w-full text-left"><thead><tr><th class="px-2 py-2 text-[10px] text-slate-400 font-bold">Puan veren ↓ / Alan →</th>${head}<th class="px-2 py-2 text-right text-[10px] text-slate-400 font-bold">İşlem</th></tr></thead><tbody>${rows}${foot}${foot2}</tbody></table>`;
         }
 
         // -------------------------------------------------------------
@@ -2352,7 +2445,9 @@ function renderRatingSubmissions() {
             if (!m || m.finalized !== true) return;
             const snap = await db.collection('match_ratings').where('matchId', '==', matchId).get();
             const agg = {};
+            const mv = {};
             snap.forEach(d => {
+                if (d.data().mvpVote) mv[d.data().mvpVote] = (mv[d.data().mvpVote] || 0) + 1;
                 const sc = d.data().scores || {};
                 Object.keys(sc).forEach(pid => {
                     const v = Number(sc[pid]);
@@ -2363,13 +2458,13 @@ function renderRatingSubmissions() {
                 });
             });
             const playerScores = {};
-            Object.keys(agg).forEach(pid => { playerScores[pid] = { avg: Math.round(agg[pid].sum / agg[pid].count * 100) / 100, count: agg[pid].count }; });
+            Object.keys(agg).forEach(pid => { playerScores[pid] = { avg: Math.round(agg[pid].sum / agg[pid].count * 100) / 100, count: agg[pid].count, mvpVotes: mv[pid] || 0 }; });
 
             const goalsOf = (name) => ((m.scorers || []).filter(s => s.name === name).reduce((s, x) => s + x.goals, 0));
             const ranked = Object.keys(playerScores)
                 .map(pid => ({ pid, ...playerScores[pid], p: players.find(p => p.id === pid) }))
                 .filter(r => r.p)
-                .sort((a, b) => b.avg - a.avg || b.count - a.count || goalsOf(b.p.name) - goalsOf(a.p.name) || a.p.name.localeCompare(b.p.name, 'tr'));
+                .sort((a, b) => (b.mvpVotes || 0) - (a.mvpVotes || 0) || b.avg - a.avg || b.count - a.count || goalsOf(b.p.name) - goalsOf(a.p.name) || a.p.name.localeCompare(b.p.name, 'tr'));
             const winner = ranked[0] || null;
             const fallback = (m.scorers && m.scorers[0] && m.scorers[0].name) || 'Belirtilmedi';
 
@@ -2507,7 +2602,9 @@ function renderRatingSubmissions() {
         function getMatchScoreMap(m) {
             if (m.playerScores && Object.keys(m.playerScores).length > 0) return { scores: m.playerScores, provisional: false };
             const agg = {};
+            const mv = {};
             matchRatings.filter(r => r.matchId === m.id).forEach(r => {
+                if (r.mvpVote) mv[r.mvpVote] = (mv[r.mvpVote] || 0) + 1;
                 Object.keys(r.scores || {}).forEach(pid => {
                     const v = Number(r.scores[pid]);
                     if (isNaN(v)) return;
@@ -2517,7 +2614,7 @@ function renderRatingSubmissions() {
                 });
             });
             const scores = {};
-            Object.keys(agg).forEach(pid => { scores[pid] = { avg: Math.round(agg[pid].sum / agg[pid].count * 100) / 100, count: agg[pid].count }; });
+            Object.keys(agg).forEach(pid => { scores[pid] = { avg: Math.round(agg[pid].sum / agg[pid].count * 100) / 100, count: agg[pid].count, mvpVotes: mv[pid] || 0 }; });
             return { scores, provisional: m.finalized === false };
         }
 
@@ -2533,7 +2630,7 @@ function renderRatingSubmissions() {
 
             const scored = [...A, ...B].filter(r => r.sc);
             let mvpId = provisional ? null : (m.mvpId || null);
-            if (!mvpId && scored.length) mvpId = [...scored].sort((a, b) => b.sc.avg - a.sc.avg || b.sc.count - a.sc.count)[0].p.id;
+            if (!mvpId && scored.length) mvpId = [...scored].sort((a, b) => (b.sc.mvpVotes || 0) - (a.sc.mvpVotes || 0) || b.sc.avg - a.sc.avg || b.sc.count - a.sc.count)[0].p.id;
             const mvpRow = scored.find(r => r.p.id === mvpId) || null;
 
             const teamAvg = rows => { const k = rows.filter(r => r.sc); return k.length ? k.reduce((s, r) => s + r.sc.avg, 0) / k.length : null; };
@@ -2556,7 +2653,7 @@ function renderRatingSubmissions() {
                                 ${isMvp ? '<i class="fa-solid fa-crown text-amber-300 text-[11px]" title="Maçın adamı"></i>' : ''}
                                 ${r.goals > 0 ? `<span class="text-[10px] font-bold text-slate-200 shrink-0" title="Gol">⚽${r.goals > 1 ? ' x' + r.goals : ''}</span>` : ''}
                             </div>
-                            <div class="text-[10px] text-slate-400">${esc(r.p.position)}${r.sc ? ' • ' + r.sc.count + ' puan' : ''}</div>
+                            <div class="text-[10px] text-slate-400">${esc(r.p.position)}${r.sc ? ' • ' + r.sc.count + ' puan' : ''}${r.sc && r.sc.mvpVotes ? ' • <span class="text-amber-300">' + r.sc.mvpVotes + ' MVP oyu</span>' : ''}</div>
                         </div>
                         <div class="text-right shrink-0">
                             ${r.sc ? `<span class="text-lg font-black ${t.text}">${r.sc.avg.toFixed(1)}</span><span class="text-[10px] text-slate-500">/10</span>` : '<span class="text-sm font-bold text-slate-600">—</span>'}
@@ -3183,6 +3280,8 @@ function renderGeneratorControls() {
             rank: 2.5,          // aynı sıradaki saha oyuncularının (1.-1., 2.-2. ...) rating farkı ortalaması: yıldızlar tek takımda toplanmasın
             top: 3,           // en güçlü 3 saha oyuncusunun ortalama farkı
             bottom: 3,        // en zayıf 3 saha oyuncusunun ortalama farkı
+            pair: 25,          // aynı takımda birlikte kazanılmış maç başına ceza (ikililer tekrar aynı takıma düşmesin)
+            pairMin: 2,        // bir ikili, birlikte en az bu kadar maç kazandıysa "çok kazanan ikili" sayılır
             ratingSoftCap: 3,  // bu farkın üstü ağır cezalandırılır
             posCount: 1000,    // bir mevkideki oyuncu sayısı farkı (tek sayıda kaçınılmaz fark hariç). Çok yüksek: mevki sayıları fiilen zorunlu olarak eşitlenir, rating ancak eşit dağılımlar arasında dengelenir
             posOdd: 0,         // (kullanılmıyor) mevki sayıları artık tam eşitlenmeye çalışılır
@@ -3329,6 +3428,39 @@ function renderGeneratorControls() {
             }, err => reportErr('squad_choice', err));
         }
 
+        // Birlikte kazanılan maç sayısı: iki oyuncunun aynı takımda oynayıp o maçı kazandığı maçların sayısı (anahtar: "id1|id2", id'ler sıralı)
+        let _pwCache = { src: null, map: new Map() };
+        function getPairWins() {
+            if (_pwCache.src === matches) return _pwCache.map;
+            const map = new Map();
+            matches.forEach(m => {
+                const A = m.teamAIds || [], B = m.teamBIds || [];
+                const a = m.teamAScore || 0, b = m.teamBScore || 0;
+                if (a === b || !A.length || !B.length) return;
+                const win = a > b ? A : B;
+                for (let i = 0; i < win.length; i++) for (let j = i + 1; j < win.length; j++) {
+                    const k = win[i] < win[j] ? win[i] + '|' + win[j] : win[j] + '|' + win[i];
+                    map.set(k, (map.get(k) || 0) + 1);
+                }
+            });
+            _pwCache = { src: matches, map };
+            return map;
+        }
+
+        // Bir takım dağılımında aynı takıma düşen "çok kazanan" ikililer: [{a, b, wins}]
+        function sameTeamWinningPairs(A, B) {
+            const pw = getPairWins();
+            const out = [];
+            [A, B].forEach(T => {
+                for (let i = 0; i < T.length; i++) for (let j = i + 1; j < T.length; j++) {
+                    const x = T[i].id, y = T[j].id;
+                    const w = pw.get(x < y ? x + '|' + y : y + '|' + x) || 0;
+                    if (w >= BAL.pairMin) out.push({ a: T[i], b: T[j], wins: w });
+                }
+            });
+            return out.sort((u, v) => v.wins - u.wins);
+        }
+
         // Rating dengesi en iyi, birbirinden yeterince farklı en fazla 5 bölünmeyi döndürür
         function computeSquadOptions(teamA, teamB, lockedIds) {
             const everyone = [...teamA, ...teamB];
@@ -3339,8 +3471,23 @@ function renderGeneratorControls() {
             const fixedA = teamA.filter(p => lockedIds.has(p.id));
             const fixedB = teamB.filter(p => lockedIds.has(p.id));
 
+            // Birlikte çok maç kazanan ikililer (matris: pw[i*NN+j])
+            const NN = everyone.length;
+            const ixOf = new Map(everyone.map((p, i) => [p.id, i]));
+            const pw = new Array(NN * NN).fill(0);
+            const pairSig = [];
+            getPairWins().forEach((w, k) => {
+                if (w < BAL.pairMin) return;
+                const [x, y] = k.split('|');
+                if (!ixOf.has(x) || !ixOf.has(y)) return;
+                const i = ixOf.get(x), j = ixOf.get(y);
+                pw[i * NN + j] = pw[j * NN + i] = w;
+                pairSig.push(k + ':' + w);
+            });
+            pairSig.sort();
+
             const sig = JSON.stringify([
-                fixedA.map(p => p.id).sort(), fixedB.map(p => p.id).sort(), BAL, SQUAD_OPTION_COUNT,
+                fixedA.map(p => p.id).sort(), fixedB.map(p => p.id).sort(), BAL, SQUAD_OPTION_COUNT, pairSig,
                 everyone.map(p => { const x = feat.get(p.id); return [p.id, x.r, x.pos, x.pos2, Math.round(x.atk * 10), Math.round(x.def * 10)]; }).sort((a, b) => a[0] < b[0] ? -1 : 1)
             ]);
             const byId = new Map(everyone.map(p => [p.id, p]));
@@ -3383,7 +3530,17 @@ function renderGeneratorControls() {
                 for (const p of B) { const x = feat.get(p.id); if (!x.gk) { atkB += x.atk; defB += x.def; nB++; } }
                 let ad = 0;
                 if (nA && nB) ad = BAL.attack * Math.abs(atkA / nA - atkB / nB) + BAL.defense * Math.abs(defA / nA - defB / nB);
-                return c + asg.pen + pr + ad;
+                // Birlikte çok maç kazanan ikililerin aynı takıma düşmesi cezalandırılır
+                let pp = 0;
+                if (pairSig.length) {
+                    for (const T of [A, B]) {
+                        for (let i = 0; i < T.length; i++) {
+                            const xi = ixOf.get(T[i].id) * NN;
+                            for (let j = i + 1; j < T.length; j++) pp += pw[xi + ixOf.get(T[j].id)];
+                        }
+                    }
+                }
+                return c + asg.pen + pr + ad + BAL.pair * pp;
             };
 
             const movable = everyone.filter(p => !lockedIds.has(p.id));
@@ -3617,6 +3774,11 @@ function renderGeneratorControls() {
                         </div>
                     </div>
                     ${posGaps.length ? `<p class="text-[10px] text-slate-400">Mevki rating farkı: ${posGaps.join(' • ')}</p>` : ''}
+                    ${(() => {
+                        const sp = sameTeamWinningPairs(o.A, o.B);
+                        if (sp.length) return `<p class="text-[10px] text-amber-300">Birlikte çok kazanan ikili aynı takımda: ${sp.slice(0, 3).map(x => `${esc(x.a.name)} &amp; ${esc(x.b.name)} (${x.wins} galibiyet)`).join(', ')}</p>`;
+                        return getPairWins().size && [...getPairWins().values()].some(w => w >= BAL.pairMin) ? '<p class="text-[10px] text-emerald-400">Birlikte çok kazanan ikililer ayrıldı.</p>' : '';
+                    })()}
                     ${[...o.A, ...o.B].some(p => (asg.get(p.id) || {}).secondary) ? `<p class="text-[10px] text-amber-300">* ikincil mevkisinde oynayan: ${[...o.A, ...o.B].filter(p => (asg.get(p.id) || {}).secondary).map(p => esc(p.name) + ' (' + esc(asg.get(p.id).pos) + ')').join(', ')}</p>` : ''}
                     <button onclick="chooseSquadOption(${i})" class="w-full text-xs font-extrabold py-2 rounded-xl border transition-all ${sel ? 'bg-emerald-500 text-slate-950 border-emerald-400' : 'bg-slate-800 hover:bg-emerald-600 hover:text-white text-emerald-300 border-slate-700'}">
                         ${sel ? '<i class="fa-solid fa-check mr-1"></i>Seçildi' : 'Bu Kadroyu Seç'}
@@ -3864,7 +4026,9 @@ function renderGeneratorControls() {
         async function finalizeMatch(matchId) {
             const snap = await db.collection('match_ratings').where('matchId', '==', matchId).get();
             const agg = {};
+            const mv = {};
             snap.forEach(d => {
+                if (d.data().mvpVote) mv[d.data().mvpVote] = (mv[d.data().mvpVote] || 0) + 1;
                 const sc = d.data().scores || {};
                 Object.keys(sc).forEach(pid => {
                     const v = Number(sc[pid]);
@@ -3877,7 +4041,7 @@ function renderGeneratorControls() {
 
             const playerScores = {};
             Object.keys(agg).forEach(pid => {
-                playerScores[pid] = { avg: Math.round(agg[pid].sum / agg[pid].count * 100) / 100, count: agg[pid].count };
+                playerScores[pid] = { avg: Math.round(agg[pid].sum / agg[pid].count * 100) / 100, count: agg[pid].count, mvpVotes: mv[pid] || 0 };
             });
 
             const m = matches.find(x => x.id === matchId);
@@ -3885,7 +4049,7 @@ function renderGeneratorControls() {
             const ranked = Object.keys(playerScores)
                 .map(pid => ({ pid, ...playerScores[pid], p: players.find(p => p.id === pid) }))
                 .filter(r => r.p)
-                .sort((a, b) => b.avg - a.avg || b.count - a.count || goalsOf(b.p.name) - goalsOf(a.p.name) || a.p.name.localeCompare(b.p.name, 'tr'));
+                .sort((a, b) => (b.mvpVotes || 0) - (a.mvpVotes || 0) || b.avg - a.avg || b.count - a.count || goalsOf(b.p.name) - goalsOf(a.p.name) || a.p.name.localeCompare(b.p.name, 'tr'));
             const winner = ranked[0] || null;
 
             let outcome = null;
@@ -3901,7 +4065,7 @@ function renderGeneratorControls() {
                     tx.update(db.collection('players').doc(winner.pid), { mvpCount: firebase.firestore.FieldValue.increment(1) });
                 }
                 tx.update(mref, upd);
-                outcome = winner ? { name: winner.p.name, avg: winner.avg } : { name: null };
+                outcome = winner ? { name: winner.p.name, avg: winner.avg, votes: winner.mvpVotes || 0 } : { name: null };
             });
             return outcome;
         }
@@ -3914,7 +4078,7 @@ function renderGeneratorControls() {
             if (got < total && !confirm(`Henüz ${got}/${total} oyuncu puanladı. Yine de kapatıp MVP'yi belirleyelim mi?`)) return;
             try {
                 const res = await finalizeMatch(open.id);
-                showToast(res && res.name ? `Puanlama kapandı. MVP: ${res.name} (ort. ${res.avg})` : "Puanlama kapandı (hiç puan gelmedi).");
+                showToast(res && res.name ? `Puanlama kapandı. MVP: ${res.name} (${res.votes || 0} MVP oyu, ort. ${res.avg})` : "Puanlama kapandı (hiç puan gelmedi).");
             } catch (err) {
                 showToast("Kapatılamadı: " + err.message);
                 reportErr('match.finalize', err);
