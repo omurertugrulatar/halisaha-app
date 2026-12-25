@@ -2064,8 +2064,8 @@
         const ROUND_DECAY = 0.6;
         const TRIM_MIN_VOTES = 3;
         const FORM_ALPHA = 0.4;
-        const FORM_WEIGHT_PER_MATCH = 0.15;
-        const FORM_MAX_WEIGHT = 0.5;
+        const FORM_WEIGHT_PER_MATCH = 0.05;
+        const FORM_MAX_WEIGHT = 0.2;
         let excludedVotes = new Set();   // yöneticinin ortalamadan çıkardığı oy verenler (settings/vote_filters)
         const voteKey = (period, voterId) => `${period || 0}|${voterId}`;
 
@@ -2137,9 +2137,9 @@
 
         // ---- Performansa dayalı otomatik rating ayarı (maç sonrası puanlar, form düşüşü, mevkiye özgü gol istatistiği) ----
         const PERF = {
-            relNeg: 6, relPos: 3,       // maç ortalamasının altında / üstünde kalınan her 1 puan için rating puanı (son maçlara ağırlık verilir)
+            relNeg: 2, relPos: 1.5,       // maç ortalamasının altında / üstünde kalınan her 1 puan için rating puanı (son maçlara ağırlık verilir)
             relAlpha: 0.4,
-            trendW: 4, trendMin: -5,    // son 2 maçın puanı önceki ortalamadan düşükse ek düşüş
+            trendW: 1.5, trendMin: -2,    // son 2 maçın puanı önceki ortalamadan düşükse ek düşüş
             fwdW: 6, fwdMin: -6, fwdMax: 4,   // forvet: maç başı gol, forvetlerin ortalamasının (en az 0,5 en çok 1,5) altı / üstü
             defW: 3, defMin: -6, defMax: 3,   // defans: maç başı yenen gol, ligdeki takım başı gol ortalamasına göre
             gkW: 4, gkMin: -7, gkMax: 3,      // kaleci: aynı ölçüt, daha ağır
@@ -2224,7 +2224,7 @@
             const base = voteAvg * (1 - formWeight) + (fi.form === null ? 0 : fi.form * formWeight);
             const goalBonus = Math.min((player.goals || 0) * 0.5, 5);
             const winBonus = Math.min((player.wins || 0) * 0.4, 4);
-            const mvpBonus = (player.mvpCount || 0) * 1.5;
+            const mvpBonus = Math.min((player.mvpCount || 0) * 0.5, 3);
             const adj = Number.isFinite(player.ratingAdjust) ? player.ratingAdjust : 0;
             const perf = getPerfAdjust(player);
             const finalRating = Math.max(1, Math.min(Math.round(base + goalBonus + winBonus + mvpBonus + perf.total + adj), 99));

@@ -366,7 +366,7 @@
                                 <h2 class="text-lg font-bold text-white flex items-center gap-2">
                                     <i class="fa-solid fa-ranking-star text-amber-400"></i> Oyuncu Liderlik ve Gerçek Rating Tablosu
                                 </h2>
-                                <p class="text-xs text-slate-400">Gerçek Rating: rating oylaması (uç oylar hariç) + maç puanı formu (en fazla %50) + gol / galibiyet / MVP bonusu</p>
+                                <p class="text-xs text-slate-400">Gerçek Rating: rating oylaması (uç oylar hariç) + maç puanı formu (en fazla %20) + gol / galibiyet / MVP bonusu</p>
                             </div>
                         </div>
 
@@ -1248,10 +1248,10 @@ function getVoteStats(player) {
         }
 
         // Maç puanı formu: tüm maçlardaki arkadaş puanlarının (1-10 x 10) üstel hareketli ortalaması.
-        // Yeni maçlar daha ağır basar; maç sayısı arttıkça formun rating içindeki payı da artar (en fazla %50).
+        // Yeni maçlar daha ağır basar; maç sayısı arttıkça formun rating içindeki payı da artar (en fazla %20).
         const FORM_ALPHA = 0.4;
-        const FORM_WEIGHT_PER_MATCH = 0.15;
-        const FORM_MAX_WEIGHT = 0.5;
+        const FORM_WEIGHT_PER_MATCH = 0.05;
+        const FORM_MAX_WEIGHT = 0.2;
 
         function getFormInfo(playerId) {
             let ema = null, n = 0;
@@ -1272,9 +1272,9 @@ function getVoteStats(player) {
 
         // ---- Performansa dayalı otomatik rating ayarı (maç sonrası puanlar, form düşüşü, mevkiye özgü gol istatistiği) ----
         const PERF = {
-            relNeg: 6, relPos: 3,       // maç ortalamasının altında / üstünde kalınan her 1 puan için rating puanı (son maçlara ağırlık verilir)
+            relNeg: 2, relPos: 1.5,       // maç ortalamasının altında / üstünde kalınan her 1 puan için rating puanı (son maçlara ağırlık verilir)
             relAlpha: 0.4,
-            trendW: 4, trendMin: -5,    // son 2 maçın puanı önceki ortalamadan düşükse ek düşüş
+            trendW: 1.5, trendMin: -2,    // son 2 maçın puanı önceki ortalamadan düşükse ek düşüş
             fwdW: 6, fwdMin: -6, fwdMax: 4,   // forvet: maç başı gol, forvetlerin ortalamasının (en az 0,5 en çok 1,5) altı / üstü
             defW: 3, defMin: -6, defMax: 3,   // defans: maç başı yenen gol, ligdeki takım başı gol ortalamasına göre
             gkW: 4, gkMin: -7, gkMax: 3,      // kaleci: aynı ölçüt, daha ağır
@@ -1363,7 +1363,7 @@ function getVoteStats(player) {
 
             const goalBonus = Math.min((player.goals || 0) * 0.5, 5);
             const winBonus = Math.min((player.wins || 0) * 0.4, 4);
-            const mvpBonus = (player.mvpCount || 0) * 1.5;
+            const mvpBonus = Math.min((player.mvpCount || 0) * 0.5, 3);
 
             // Yönetici ayarı: oy manipülasyonlarını dengelemek için elle eklenen artı/eksi puan
             const adj = Number.isFinite(player.ratingAdjust) ? player.ratingAdjust : 0;
